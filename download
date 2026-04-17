@@ -1,0 +1,687 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Camera,
+  ClipboardList,
+  Database,
+  FileText,
+  LocateFixed,
+  MapPinned,
+  Route,
+  Settings,
+  CheckCircle2,
+  AlertTriangle,
+} from 'lucide-react';
+
+type Config = {
+  gpsAutomatico: boolean;
+  converterJpg: boolean;
+  exportarKmz: boolean;
+  exportarPdf: boolean;
+  exportarExcel: boolean;
+  usarBaseSnv: boolean;
+  modoOffline: boolean;
+  rodoviaPadrao: string;
+  ufPadrao: string;
+  qualidadeFoto: string;
+};
+
+type FormData = {
+  fotoPrincipal: string;
+  data: string;
+  hora: string;
+  latitude: string;
+  longitude: string;
+  utmX: string;
+  utmY: string;
+  fuso: string;
+  origemLocalizacao: string;
+  codigoSnv: string;
+  trechoSnv: string;
+  kmSnv: string;
+  municipio: string;
+  uf: string;
+  rodoviaDetectada: string;
+  sentidoDetectado: string;
+  statusSnv: string;
+  rodoviaCampo: string;
+  localReferencia: string;
+  kmCampo: string;
+  sentidoCampo: string;
+  idSequencial: string;
+  identificacao: string;
+  nomePopular: string;
+  especie: string;
+  grupoTaxonomico: string;
+  familia: string;
+  faixaEtaria: string;
+  presencaGrupo: string;
+  condicaoAnimal: string;
+  sinaisTrauma: string;
+  distanciaFaixaDominio: string;
+  observacoes: string;
+};
+
+type Registro = FormData & { id: string; criadoEm: string };
+
+type TabKey = 'manual' | 'configuracoes' | 'automatico';
+
+const STORAGE_KEY = 'cfa-rodovias-storage';
+
+const defaultConfig: Config = {
+  gpsAutomatico: true,
+  converterJpg: true,
+  exportarKmz: true,
+  exportarPdf: true,
+  exportarExcel: true,
+  usarBaseSnv: true,
+  modoOffline: false,
+  rodoviaPadrao: 'BR-393/RJ',
+  ufPadrao: 'RJ',
+  qualidadeFoto: 'Alta',
+};
+
+const initialForm: FormData = {
+  fotoPrincipal: '',
+  data: '',
+  hora: '',
+  latitude: '',
+  longitude: '',
+  utmX: '',
+  utmY: '',
+  fuso: '23S',
+  origemLocalizacao: 'GPS',
+  codigoSnv: '',
+  trechoSnv: '',
+  kmSnv: '',
+  municipio: '',
+  uf: 'RJ',
+  rodoviaDetectada: '',
+  sentidoDetectado: '',
+  statusSnv: 'Pendente',
+  rodoviaCampo: 'BR-393/RJ',
+  localReferencia: '',
+  kmCampo: '',
+  sentidoCampo: '',
+  idSequencial: '',
+  identificacao: '',
+  nomePopular: '',
+  especie: '',
+  grupoTaxonomico: '',
+  familia: '',
+  faixaEtaria: '',
+  presencaGrupo: '',
+  condicaoAnimal: '',
+  sinaisTrauma: '',
+  distanciaFaixaDominio: '',
+  observacoes: '',
+};
+
+function nowParts() {
+  const now = new Date();
+  const iso = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString();
+  return { date: iso.slice(0, 10), time: iso.slice(11, 16) };
+}
+
+function fakeUtm(latitude: number, longitude: number) {
+  const utmX = (500000 + longitude * 1000).toFixed(2);
+  const utmY = (7500000 + latitude * 1000).toFixed(2);
+  return { utmX, utmY, fuso: latitude < 0 ? '23S' : '23N' };
+}
+
+function inferSnvFromGps(latitude: number, longitude: number) {
+  // Substitua esta lógica simulada pela consulta à base oficial georreferenciada do SNV/DNIT.
+  const near393 = latitude < -21.8 && latitude > -22.4 && longitude < -42.0 && longitude > -43.2;
+
+  if (near393) {
+    return {
+      codigoSnv: '393BRRJ1200',
+      trechoSnv: 'Entr. RJ-149 / Sapucaia / Tramo monitorado',
+      kmSnv: '121.0',
+      municipio: 'Sapucaia',
+      uf: 'RJ',
+      rodoviaDetectada: 'BR-393/RJ',
+      sentidoDetectado: 'Crescente',
+      statusSnv: 'Preenchido automaticamente pela base SNV',
+    };
+  }
+
+  return {
+    codigoSnv: '',
+    trechoSnv: '',
+    kmSnv: '',
+    municipio: '',
+    uf: '',
+    rodoviaDetectada: '',
+    sentidoDetectado: '',
+    statusSnv: 'Sem correspondência confiável — revisar manualmente',
+  };
+}
+
+function buildIdentifier(form: FormData) {
+  const seq = String(form.idSequencial || '000').padStart(3, '0');
+  const rodovia = (form.rodoviaCampo || form.rodoviaDetectada || 'RODOVIA').replace(/[^A-Za-z0-9]+/g, '_');
+  const km = (form.kmCampo || form.kmSnv || 'SEMKM').replace(/[^0-9A-Za-z.]+/g, '_');
+  return `FAUNA_${seq}_${rodovia}_KM${km}`;
+}
+
+function App() {
+  const [tab, setTab] = useState<TabKey>('manual');
+  const [config, setConfig] = useState<Config>(defaultConfig);
+  const [form, setForm] = useState<FormData>(initialForm);
+  const [registros, setRegistros] = useState<Registro[]>([]);
+  const [gpsLoading, setGpsLoading] = useState(false);
+
+  useEffect(() => {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return;
+    try {
+      const parsed = JSON.parse(raw) as { config?: Config; form?: FormData; registros?: Registro[] };
+      setConfig(parsed.config ?? defaultConfig);
+      setForm(parsed.form ?? initialForm);
+      setRegistros(parsed.registros ?? []);
+    } catch {
+      // ignora storage inválido
+    }
+  }, []);
+
+  useEffect(() => {
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ config, form, registros }));
+  }, [config, form, registros]);
+
+  useEffect(() => {
+    setForm((prev) => ({ ...prev, identificacao: buildIdentifier(prev) }));
+  }, [form.idSequencial, form.kmCampo, form.kmSnv, form.rodoviaCampo, form.rodoviaDetectada]);
+
+  const completos = useMemo(
+    () => registros.filter((r) => !!r.nomePopular && !!r.especie && !!(r.kmCampo || r.kmSnv)).length,
+    [registros],
+  );
+
+  const updateField = (key: keyof FormData, value: string) => {
+    setForm((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const updateConfig = (key: keyof Config, value: boolean | string) => {
+    setConfig((prev) => ({ ...prev, [key]: value as never }));
+  };
+
+  const capturarGps = async () => {
+    if (!navigator.geolocation) return;
+
+    setGpsLoading(true);
+    try {
+      const pos = await new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, {
+          enableHighAccuracy: true,
+          timeout: 15000,
+          maximumAge: 0,
+        });
+      });
+
+      const latitude = pos.coords.latitude;
+      const longitude = pos.coords.longitude;
+      const { date, time } = nowParts();
+      const utm = fakeUtm(latitude, longitude);
+      const snv = config.usarBaseSnv
+        ? inferSnvFromGps(latitude, longitude)
+        : {
+            codigoSnv: '',
+            trechoSnv: '',
+            kmSnv: '',
+            municipio: '',
+            uf: config.ufPadrao,
+            rodoviaDetectada: config.rodoviaPadrao,
+            sentidoDetectado: '',
+            statusSnv: 'Base SNV desativada nos parâmetros',
+          };
+
+      setForm((prev) => ({
+        ...prev,
+        data: prev.data || date,
+        hora: prev.hora || time,
+        latitude: latitude.toFixed(6),
+        longitude: longitude.toFixed(6),
+        utmX: utm.utmX,
+        utmY: utm.utmY,
+        fuso: utm.fuso,
+        origemLocalizacao: 'GPS',
+        codigoSnv: snv.codigoSnv,
+        trechoSnv: snv.trechoSnv,
+        kmSnv: snv.kmSnv,
+        municipio: snv.municipio,
+        uf: snv.uf || config.ufPadrao,
+        rodoviaDetectada: snv.rodoviaDetectada,
+        sentidoDetectado: snv.sentidoDetectado,
+        statusSnv: snv.statusSnv,
+      }));
+
+      setTab('automatico');
+    } finally {
+      setGpsLoading(false);
+    }
+  };
+
+  const registrarOcorrencia = () => {
+    const registro: Registro = {
+      ...form,
+      id: crypto.randomUUID(),
+      criadoEm: new Date().toISOString(),
+    };
+
+    setRegistros((prev) => [registro, ...prev]);
+    setForm({ ...initialForm, rodoviaCampo: config.rodoviaPadrao, uf: config.ufPadrao });
+    setTab('manual');
+  };
+
+  const snvOk = !!form.codigoSnv && !!form.rodoviaDetectada;
+
+  return (
+    <div className="app-shell">
+      <div className="container">
+        <header className="hero">
+          <div className="hero-main">
+            <div className="hero-badges">
+              <span className="badge badge-hero">DNIT / SNV</span>
+              <span className="badge badge-hero">Fauna atropelada</span>
+              <span className="badge badge-hero">GPS assistido</span>
+            </div>
+            <h1>CFA - Rodovias</h1>
+            <p>
+              Aplicativo técnico para registro de fauna atropelada em rodovias federais, com apoio de GPS e
+              referência viária baseada no SNV do DNIT.
+            </p>
+          </div>
+          <div className="hero-stats">
+            <InfoCard label="Ocorrências" value={String(registros.length)} />
+            <InfoCard label="Validados" value={String(completos)} />
+            <div className="hero-system-card">
+              <div className="hero-system-text">
+                <div className="hero-label">Sistema oficial</div>
+                <div>
+                  Registro técnico, localização assistida e estrutura preparada para integração com base SNV do
+                  DNIT.
+                </div>
+              </div>
+              <Route size={30} />
+            </div>
+          </div>
+        </header>
+
+        <div className="content-grid">
+          <section className="panel">
+            <div className="panel-header">
+              <h2>
+                <ClipboardList size={22} /> Painel de registro
+              </h2>
+            </div>
+
+            <div className="tabs">
+              <button className={tab === 'manual' ? 'tab active' : 'tab'} onClick={() => setTab('manual')}>
+                1/3 Registro manual
+              </button>
+              <button
+                className={tab === 'configuracoes' ? 'tab active' : 'tab'}
+                onClick={() => setTab('configuracoes')}
+              >
+                2/3 Parâmetros
+              </button>
+              <button className={tab === 'automatico' ? 'tab active' : 'tab'} onClick={() => setTab('automatico')}>
+                3/3 Captura automática
+              </button>
+            </div>
+
+            {tab === 'manual' && (
+              <div className="panel-block">
+                <div className="block-top">
+                  <div>
+                    <h3>Registro manual</h3>
+                    <p>
+                      Preencha os dados operacionais e biológicos. Os campos viários podem ser complementados
+                      automaticamente na etapa de captura assistida.
+                    </p>
+                  </div>
+                  <span className="badge badge-outline">Página 1/3</span>
+                </div>
+
+                <div className="form-grid">
+                  <Field label="Rodovia informada em campo">
+                    <input value={form.rodoviaCampo} onChange={(e) => updateField('rodoviaCampo', e.target.value)} />
+                  </Field>
+                  <Field label="Local / referência">
+                    <input value={form.localReferencia} onChange={(e) => updateField('localReferencia', e.target.value)} />
+                  </Field>
+                  <Field label="Km informado em campo">
+                    <input value={form.kmCampo} onChange={(e) => updateField('kmCampo', e.target.value)} />
+                  </Field>
+                  <Field label="Sentido informado em campo">
+                    <input value={form.sentidoCampo} onChange={(e) => updateField('sentidoCampo', e.target.value)} />
+                  </Field>
+                  <Field label="ID sequencial">
+                    <input value={form.idSequencial} onChange={(e) => updateField('idSequencial', e.target.value)} />
+                  </Field>
+                  <Field label="Identificação do registro">
+                    <input value={form.identificacao} onChange={(e) => updateField('identificacao', e.target.value)} />
+                  </Field>
+                  <Field label="Nome popular">
+                    <input value={form.nomePopular} onChange={(e) => updateField('nomePopular', e.target.value)} />
+                  </Field>
+                  <Field label="Espécie">
+                    <input value={form.especie} onChange={(e) => updateField('especie', e.target.value)} />
+                  </Field>
+                  <Field label="Grupo taxonômico">
+                    <input value={form.grupoTaxonomico} onChange={(e) => updateField('grupoTaxonomico', e.target.value)} />
+                  </Field>
+                  <Field label="Família">
+                    <input value={form.familia} onChange={(e) => updateField('familia', e.target.value)} />
+                  </Field>
+                  <Field label="Faixa etária">
+                    <input value={form.faixaEtaria} onChange={(e) => updateField('faixaEtaria', e.target.value)} />
+                  </Field>
+                  <Field label="Presença de grupo social">
+                    <input value={form.presencaGrupo} onChange={(e) => updateField('presencaGrupo', e.target.value)} />
+                  </Field>
+                  <Field label="Condição do animal">
+                    <input value={form.condicaoAnimal} onChange={(e) => updateField('condicaoAnimal', e.target.value)} />
+                  </Field>
+                  <Field label="Distância da Faixa de Domínio (DL)">
+                    <input
+                      value={form.distanciaFaixaDominio}
+                      onChange={(e) => updateField('distanciaFaixaDominio', e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Sinais visuais de trauma" full>
+                    <textarea value={form.sinaisTrauma} onChange={(e) => updateField('sinaisTrauma', e.target.value)} />
+                  </Field>
+                  <Field label="Observações" full>
+                    <textarea value={form.observacoes} onChange={(e) => updateField('observacoes', e.target.value)} />
+                  </Field>
+                </div>
+              </div>
+            )}
+
+            {tab === 'configuracoes' && (
+              <div className="panel-block">
+                <div className="block-top">
+                  <div>
+                    <h3>Parâmetros operacionais</h3>
+                    <p>Defina parâmetros de captura, exportação e consulta à base oficial SNV do DNIT.</p>
+                  </div>
+                  <span className="badge badge-outline">Página 2/3</span>
+                </div>
+
+                <div className="switch-grid">
+                  <SwitchField
+                    label="GPS automático"
+                    checked={config.gpsAutomatico}
+                    onChange={(v) => updateConfig('gpsAutomatico', v)}
+                  />
+                  <SwitchField
+                    label="Converter fotos para JPG"
+                    checked={config.converterJpg}
+                    onChange={(v) => updateConfig('converterJpg', v)}
+                  />
+                  <SwitchField
+                    label="Usar base SNV oficial"
+                    checked={config.usarBaseSnv}
+                    onChange={(v) => updateConfig('usarBaseSnv', v)}
+                  />
+                  <SwitchField
+                    label="Modo offline"
+                    checked={config.modoOffline}
+                    onChange={(v) => updateConfig('modoOffline', v)}
+                  />
+                  <SwitchField
+                    label="Exportar KMZ"
+                    checked={config.exportarKmz}
+                    onChange={(v) => updateConfig('exportarKmz', v)}
+                  />
+                  <SwitchField
+                    label="Exportar PDF"
+                    checked={config.exportarPdf}
+                    onChange={(v) => updateConfig('exportarPdf', v)}
+                  />
+                  <SwitchField
+                    label="Exportar Excel"
+                    checked={config.exportarExcel}
+                    onChange={(v) => updateConfig('exportarExcel', v)}
+                  />
+                  <Field label="Qualidade da foto">
+                    <input value={config.qualidadeFoto} onChange={(e) => updateConfig('qualidadeFoto', e.target.value)} />
+                  </Field>
+                  <Field label="Rodovia padrão">
+                    <input value={config.rodoviaPadrao} onChange={(e) => updateConfig('rodoviaPadrao', e.target.value)} />
+                  </Field>
+                  <Field label="UF padrão">
+                    <input value={config.ufPadrao} onChange={(e) => updateConfig('ufPadrao', e.target.value)} />
+                  </Field>
+                </div>
+
+                <div className="notice warning">
+                  A base SNV do DNIT é a fonte oficial de referência viária deste aplicativo. O uso do GPS serve para
+                  inferir o trecho rodoviário federal mais próximo e o km SNV. Quando não houver correspondência
+                  confiável, o app deve liberar correção manual.
+                </div>
+              </div>
+            )}
+
+            {tab === 'automatico' && (
+              <div className="panel-block panel-block-auto">
+                <div className="block-top">
+                  <div>
+                    <h3>Captura automática</h3>
+                    <p>
+                      Capture a imagem, obtenha o GPS e preencha automaticamente Código SNV, Trecho SNV, Km SNV,
+                      Município, UF, Rodovia e Sentido sempre que houver correspondência confiável.
+                    </p>
+                  </div>
+                  <span className="badge badge-solid">Página 3/3</span>
+                </div>
+
+                <div className="action-row">
+                  <button className="button primary" onClick={capturarGps}>
+                    <LocateFixed size={16} /> {gpsLoading ? 'Localizando...' : 'Localizar e consultar SNV'}
+                  </button>
+                  <button className="button secondary" type="button">
+                    <Camera size={16} /> Capturar imagem
+                  </button>
+                </div>
+
+                <div className="form-grid">
+                  <Field label="Data automática">
+                    <input className="auto" value={form.data} onChange={(e) => updateField('data', e.target.value)} />
+                  </Field>
+                  <Field label="Hora automática">
+                    <input className="auto" value={form.hora} onChange={(e) => updateField('hora', e.target.value)} />
+                  </Field>
+                  <Field label="Latitude">
+                    <input className="auto" value={form.latitude} onChange={(e) => updateField('latitude', e.target.value)} />
+                  </Field>
+                  <Field label="Longitude">
+                    <input className="auto" value={form.longitude} onChange={(e) => updateField('longitude', e.target.value)} />
+                  </Field>
+                  <Field label="UTM X">
+                    <input className="auto" value={form.utmX} onChange={(e) => updateField('utmX', e.target.value)} />
+                  </Field>
+                  <Field label="UTM Y">
+                    <input className="auto" value={form.utmY} onChange={(e) => updateField('utmY', e.target.value)} />
+                  </Field>
+                  <Field label="Fuso">
+                    <input className="auto" value={form.fuso} onChange={(e) => updateField('fuso', e.target.value)} />
+                  </Field>
+                  <Field label="Origem da localização">
+                    <input
+                      className="auto"
+                      value={form.origemLocalizacao}
+                      onChange={(e) => updateField('origemLocalizacao', e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Código SNV">
+                    <input className="auto" value={form.codigoSnv} onChange={(e) => updateField('codigoSnv', e.target.value)} />
+                  </Field>
+                  <Field label="Trecho SNV">
+                    <input className="auto" value={form.trechoSnv} onChange={(e) => updateField('trechoSnv', e.target.value)} />
+                  </Field>
+                  <Field label="Km SNV">
+                    <input className="auto" value={form.kmSnv} onChange={(e) => updateField('kmSnv', e.target.value)} />
+                  </Field>
+                  <Field label="Município">
+                    <input className="auto" value={form.municipio} onChange={(e) => updateField('municipio', e.target.value)} />
+                  </Field>
+                  <Field label="UF">
+                    <input className="auto" value={form.uf} onChange={(e) => updateField('uf', e.target.value)} />
+                  </Field>
+                  <Field label="Rodovia detectada">
+                    <input
+                      className="auto"
+                      value={form.rodoviaDetectada}
+                      onChange={(e) => updateField('rodoviaDetectada', e.target.value)}
+                    />
+                  </Field>
+                  <Field label="Sentido detectado">
+                    <input
+                      className="auto"
+                      value={form.sentidoDetectado}
+                      onChange={(e) => updateField('sentidoDetectado', e.target.value)}
+                    />
+                  </Field>
+
+                  <div className="status-box full-width">
+                    <div className="status-title">
+                      {snvOk ? <CheckCircle2 size={16} color="#137333" /> : <AlertTriangle size={16} color="#b06000" />}
+                      {form.statusSnv || 'Aguardando captura'}
+                    </div>
+                    <p>
+                      Se a localização GPS não estiver disponível, o aplicativo deve permitir o preenchimento manual
+                      de Código SNV, Trecho SNV, Km SNV, Município, UF, Rodovia e Sentido.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            <div className="bottom-actions">
+              <button className="button official" onClick={registrarOcorrencia}>
+                Registrar ocorrência
+              </button>
+              <button className="button outlined">
+                <FileText size={16} /> Emitir ficha PDF
+              </button>
+              <button className="button outlined">
+                <Database size={16} /> Emitir planilha Excel
+              </button>
+              <button className="button outlined">
+                <MapPinned size={16} /> Emitir arquivo KMZ
+              </button>
+            </div>
+          </section>
+
+          <aside className="side-grid">
+            <section className="panel side-panel">
+              <div className="panel-header">
+                <h2>
+                  <Route size={20} /> Diretriz operacional
+                </h2>
+              </div>
+              <div className="stack-list">
+                <div className="stack-card">A base SNV do DNIT será a fonte oficial de referência viária do aplicativo.</div>
+                <div className="stack-card">
+                  O app deve usar a localização GPS para inferir o trecho rodoviário federal mais próximo e o km SNV.
+                </div>
+                <div className="stack-card">
+                  Quando o GPS não estiver disponível ou a confiança da correspondência for baixa, os campos viários
+                  devem permanecer editáveis manualmente.
+                </div>
+              </div>
+            </section>
+
+            <section className="panel side-panel">
+              <div className="panel-header">
+                <h2>
+                  <Settings size={20} /> Evolução do sistema
+                </h2>
+              </div>
+              <div className="roadmap-card green">
+                <strong>Versão 1</strong>
+                <span>Interface moderna, fotos em JPG, GPS automático, UTM automática, salvar registros e exportar KMZ/PDF/Excel.</span>
+              </div>
+              <div className="roadmap-card blue">
+                <strong>Versão 2</strong>
+                <span>Integração com base SNV, cálculo automático do km e preenchimento automático de rodovia/UF/município.</span>
+              </div>
+              <div className="roadmap-card violet">
+                <strong>Versão 3</strong>
+                <span>Modo offline forte, mapa, sincronização externa e publicação como app instalável.</span>
+              </div>
+            </section>
+
+            <section className="panel side-panel">
+              <div className="panel-header">
+                <h2>
+                  <ClipboardList size={20} /> Ocorrências registradas
+                </h2>
+              </div>
+
+              {registros.length === 0 ? (
+                <div className="empty-card">Nenhum registro salvo ainda.</div>
+              ) : (
+                <div className="record-list">
+                  {registros.map((registro) => (
+                    <div key={registro.id} className="record-item">
+                      <div className="record-title">{registro.nomePopular || 'Fauna não informada'} • {registro.especie || 'Espécie não informada'}</div>
+                      <div className="record-sub">{registro.rodoviaDetectada || registro.rodoviaCampo || 'Rodovia'} • Km {registro.kmSnv || registro.kmCampo || '-'}</div>
+                      <div className="record-sub">{registro.municipio || 'Município'} / {registro.uf || 'UF'}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+          </aside>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Field({ label, children, full = false }: { label: string; children: React.ReactNode; full?: boolean }) {
+  return (
+    <label className={full ? 'field full-width' : 'field'}>
+      <span>{label}</span>
+      {children}
+    </label>
+  );
+}
+
+function SwitchField({
+  label,
+  checked,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  onChange: (value: boolean) => void;
+}) {
+  return (
+    <div className="switch-card">
+      <span>{label}</span>
+      <button
+        type="button"
+        className={checked ? 'switch active' : 'switch'}
+        onClick={() => onChange(!checked)}
+        aria-pressed={checked}
+      >
+        <span className="switch-thumb" />
+      </button>
+    </div>
+  );
+}
+
+function InfoCard({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="hero-mini-card">
+      <div className="hero-label">{label}</div>
+      <div className="hero-value">{value}</div>
+    </div>
+  );
+}
+
+export default App;
